@@ -13,6 +13,10 @@ using UnityEngine;
 using static MeleeStats;
 using static RangedStats;
 using static Utils;
+using Restart.Models;
+using UnityEngine.Networking;
+using System.Text;
+using UnityEngine.SceneManagement;
 
 
 [System.Serializable]
@@ -30,7 +34,6 @@ public class ArmyNew : MonoBehaviour
 
     public ArmyRole role;
     public GameObject selectionCirclePrefab;
-    public CombactManager combactManager;
     public Transform soldiersHolder;
     public Transform pathCreatorsHolder;
     public ArmyNew enemy;
@@ -59,23 +62,7 @@ public class ArmyNew : MonoBehaviour
     {
         get { return "unit" + ((int)role + 1); }
     }
-
-
-
-    private void OnDrawGizmos()
-    {
-        if(!Application.isPlaying)
-        {
-            InstantiateArmy(true);
-            partions = new List<List<UnitNew>>();
-            partions.Add(units);
-        }
-        else
-        {
-            //CheckPartitions();
-        }
-
-    }
+    
 
 
     List<UnitNew> tempList = new List<UnitNew>();
@@ -86,84 +73,6 @@ public class ArmyNew : MonoBehaviour
     float clusterWidth;
     UnitNew u;
     Polygon geom;
-    private void CheckPartitions()
-    {
-        tempList.Clear();
-
-        GUI.color = Color.yellow;
-
-
-        var simpleDbscan = new DbscanAlgorithm<Tuple<UnitNew,Vector3>>((v1, v2) => Vector3.SqrMagnitude(v1.Item2-v2.Item2));
-        var result = simpleDbscan.ComputeClusterDbscan(units.Select(u => new Tuple<UnitNew, Vector3>(u, u.position)).ToArray(), epsilon: epsClust, minimumPoints: 1);
-
-
-
-
-        foreach (var p in result.Clusters.Values)
-        {
-            clusterPos = Vector3.zero;
-            totalSoldiers = 0;
-
-
-            geom = (Polygon)new ConvexHull(p.SelectMany(u => u.Feature.Item1.rectangle).ToArray(), GeometryFactory.Default).GetConvexHull();
-            var coords = geom.Coordinates;
-            for (int j = 0; j < coords.Length - 1; j++)
-            {
-                Gizmos.DrawLine(new Vector3((float)coords[j].X, 5, (float)coords[j].Y),
-                                new Vector3((float)coords[j + 1].X, 5, (float)coords[j + 1].Y));
-            }
-
-
-
-
-            int i = 0;
-            foreach (var tuple in p)
-            {
-                u = tuple.Feature.Item1;
-                clusterPos += tuple.Feature.Item2;
-                totalSoldiers += u.numOfSoldiers;
-
-
-
-
-                //clusterWidth += u.width;
-
-                if (i++ != 0)
-                {
-
-
-
-
-
-                }
-
-
-            }
-
-            clusterPos = clusterPos / p.Count + Vector3.up * 5;
-
-            Handles.Label(clusterPos, 
-                "# Soldier: " + totalSoldiers + "\n" +
-                "Perimeter/Sold coedd: " + (geom.Length / totalSoldiers).ToString("F2")
-                );
-
-
-
-            Gizmos.DrawSphere(clusterPos, 0.5f);
-        }
-
-
-
-
-
-
-
-
-
-
-    }
-
-
 
 
 
@@ -218,6 +127,7 @@ public class ArmyNew : MonoBehaviour
         archerUnits = new List<ArcherNew>(archersStats.Count);
         cavalryUnits = new List<UnitNew>(cavalryStats.Count);
 
+
         float infantryLineDepth = 2 * GetHalfLenght(infantryStats.First().meleeHolder.soldierDistVertical, infantryStats.First().meleeHolder.startingCols);
 
         float infantryLineLength = 0;
@@ -231,6 +141,7 @@ public class ArmyNew : MonoBehaviour
         for (int i = 0; i < infantryStats.Count; i++)
         {
             Gizmos.color = Color.green;
+            
             Vector3 curPos = start * (i / c) + end * (1 - i / c);
             var u = infantryStats.ElementAt(i);
             if (debug)
@@ -283,7 +194,7 @@ public class ArmyNew : MonoBehaviour
             else
                 AddArcherAtPos(curPos, u, i);
         }
-
+ 
 
     }
 
@@ -430,7 +341,191 @@ public class ArmyNew : MonoBehaviour
         rb.useGravity = false;
     }
 
+  // RL INTEGRATION CODE BELOW
+    private bool episodeOver = false;
+    private bool finalEpisodeSent = false;
 
+    private BattleState battleState = BattleState.ONGOING;
+
+
+    // URL to your Flask server
+    private string baseUrl = "http://127.0.0.1:5000";
+
+    void Start()
+    {
+        // Start the first interaction with the Python agent
+       // StartCoroutine(SendStep(units, enemy.units));
+    }
+
+    void Update()
+    {
+        // Assume this is the attacker
+        if (units.Count == 0)
+        {
+            // Send final reward once at the end
+            StartCoroutine(SendEndEpisode());
+            battleState = BattleState.DEFEAT;
+            episodeOver = false;
+        }
+
+        if (enemy.units.Count == 0)
+        {
+            // Send final reward once at the end
+            StartCoroutine(SendEndEpisode());
+            battleState = BattleState.VICTORY;
+            episodeOver = false;
+        }
+        
+
+        // Send step data to Flask
+        if (!episodeOver)
+        {
+            StartCoroutine(SendStep());
+        }
+        else if (episodeOver)
+        {
+            // Send final reward once at the end
+            StartCoroutine(SendEndEpisode());
+            
+        }
+          
+    }
+
+    IEnumerator SendStep()
+    {
+        var alliedUnitSteps = units.Select(u => new UnitStep
+        {
+            id = u.ID,
+            commandedTarget = u.commandTarget != null ? u.commandTarget.ID : -1,
+            fightingTarget = u.fightingTarget != null ? u.fightingTarget.ID : -1,
+            numCols = u.numCols,
+            movementState = (int)u.movementState,
+            state = (int)u.state,
+            combactState = (int)u.combactState,
+            position = new Vector3(u.position.x, u.position.y, u.position.z)
+        }).ToList();
+
+        var enemyUnitSteps = enemy.units.Select(u => new UnitStep
+        {
+            id = u.ID,
+            commandedTarget = u.commandTarget != null ? u.commandTarget.ID : -1,
+            fightingTarget = u.fightingTarget != null ? u.fightingTarget.ID : -1,
+            numCols = u.numCols,
+            movementState = (int)u.movementState,
+            state = (int)u.state,
+            combactState = (int)u.combactState,
+            position = new Vector3(u.position.x, u.position.y, u.position.z)
+        }).ToList();
+        // Build JSON payload
+        var stepData = new StepData
+        {
+            alliedUnitSteps = alliedUnitSteps,
+            enemyUnitSteps = enemyUnitSteps
+        };
+
+        string json = JsonUtility.ToJson(stepData);
+        Console.WriteLine(json);
+
+        using (UnityWebRequest request = new UnityWebRequest(baseUrl + "/step", "POST"))
+        {
+            byte[] bodyRaw = Encoding.UTF8.GetBytes(json);
+            request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/json");
+
+            yield return request.SendWebRequest();
+
+            // if (request.result == UnityWebRequest.Result.Success)
+            // {
+            //     // do nothing for now
+            // }
+            // else
+            // {
+            //     Debug.LogError("Step error: " + request.error);
+            // }
+        }
+    }
+
+    IEnumerator SendEndEpisode()
+    {
+        if (finalEpisodeSent)
+        {
+            //Application.Quit();
+            yield break;
+        }
+
+        float finalReward = battleState == BattleState.VICTORY ? 1.0f : -1.0f;
+        var data = new FinalRewardData { final_reward = finalReward };
+        string json = JsonUtility.ToJson(data);
+        
+
+        using (UnityWebRequest request = new UnityWebRequest(baseUrl + "/end_episode", "POST"))
+        {
+            byte[] bodyRaw = Encoding.UTF8.GetBytes(json);
+            request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/json");
+
+            yield return request.SendWebRequest();
+            SceneManager.LoadScene(SceneManager.GetActiveScene().name);
+
+
+            // if (request.result == UnityWebRequest.Result.Success)
+            // {
+            //     Debug.Log("Episode complete: " + request.downloadHandler.text);
+            // }
+            // else
+            // {
+            //     Debug.LogError("End episode error: " + request.error);
+            // }
+        }
+        episodeOver = false;
+            finalEpisodeSent = true;
+    }
+
+    IEnumerator GetNextEnemyStep()
+    {
+        using (UnityWebRequest request = new UnityWebRequest(baseUrl + "/end_episode", "POST"))
+        {
+            byte[] bodyRaw = Encoding.UTF8.GetBytes(json);
+            request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/json");
+
+            var result =  request.SendWebRequest();
+            var wait = new WaitUntil(() => result.isDone);
+            wait.moveNext();
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+                string responseText = request.downloadHandler.text;
+                // interpret responseText as next action
+                StepResponse stepResponse = JsonUtility.FromJson<StepResponse>(responseText);
+                int nextAction = stepResponse.next_action;
+                // Process the next action as needed
+            }
+            else
+            {
+                Debug.LogError("Get next step error: " + request.error);
+            }
+        }
+
+    }
+
+
+    // Helper wrapper so Unity’s JsonUtility can handle dictionaries
+[Serializable]
+public class StepData
+{
+    [SerializeField] public List<UnitStep> alliedUnitSteps = new List<UnitStep>();
+    [SerializeField] public List<UnitStep> enemyUnitSteps = new List<UnitStep>();
+}
+
+
+    [System.Serializable]
+    private class StepResponse { public int next_action; }
+
+    [System.Serializable]
+    private class FinalRewardData { public float final_reward; }
 
 
 
